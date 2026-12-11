@@ -9,7 +9,7 @@ on:
     - cron: '23 4 * * *'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: zitadel-upstream-backup
@@ -22,9 +22,11 @@ jobs:
     steps:
       - name: Mirror upstream main into dedicated backup branch
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          GIT_TERMINAL_PROMPT: 0
         run: |
           set -euo pipefail
+          : "${GH_TOKEN:?Configure the BACKUP_TOKEN Actions secret with Contents and Workflows write permissions}"
           git init mirror
           cd mirror
           git remote add upstream https://github.com/zitadel/zitadel.git
@@ -32,4 +34,7 @@ jobs:
           git fetch --no-tags upstream main
           # Only the dedicated backup branch is replaced. Never modify fork main.
           git push --force backup FETCH_HEAD:refs/heads/backup/upstream-main
-          echo "Backed up upstream main: $(git rev-parse FETCH_HEAD)"
+          expected="$(git rev-parse FETCH_HEAD)"
+          actual="$(git ls-remote --exit-code backup refs/heads/backup/upstream-main | cut -f1)"
+          test "$actual" = "$expected"
+          echo "Backed up upstream main: $expected"
