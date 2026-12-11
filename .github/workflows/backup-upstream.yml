@@ -9,7 +9,7 @@ on:
     - cron: '23 4 * * *'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: zitadel-upstream-backup
@@ -18,23 +18,65 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
-      - name: Mirror upstream main into dedicated backup branch
+      - name: Back up upstream main as a verified Git bundle
         env:
-          GH_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GIT_TERMINAL_PROMPT: 0
         run: |
           set -euo pipefail
-          : "${GH_TOKEN:?Configure the BACKUP_TOKEN Actions secret with Contents and Workflows write permissions}"
-          git init mirror
-          cd mirror
-          git remote add upstream https://github.com/zitadel/zitadel.git
-          git remote add backup "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --no-tags upstream main
-          # Only the dedicated backup branch is replaced. Never modify fork main.
-          git push --force backup FETCH_HEAD:refs/heads/backup/upstream-main
-          expected="$(git rev-parse FETCH_HEAD)"
-          actual="$(git ls-remote --exit-code backup refs/heads/backup/upstream-main | cut -f1)"
-          test "$actual" = "$expected"
-          echo "Backed up upstream main: $expected"
+          export LC_ALL=C
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          git init --bare "$work/upstream.git"
+          git -C "$work/upstream.git" fetch --no-tags \
+            https://github.com/zitadel/zitadel.git \
+            refs/heads/main:refs/heads/main
+          sha="$(git -C "$work/upstream.git" rev-parse refs/heads/main)"
+          tag="source-backup-$sha"
+          export GH_REPO="$GITHUB_REPOSITORY"
+
+          # A published release for this SHA has already been verified.
+          if release="$(gh release view "$tag" --json isDraft,assets 2>/dev/null)"; then
+            if jq -e '.isDraft == false and any(.assets[]; .name == "SHA256SUMS") and any(.assets[]; .name == "zitadel.bundle" or (.name | startswith("zitadel.bundle.part-")))' <<< "$release" >/dev/null; then
+              echo "Backup already published: $tag"
+              exit 0
+            fi
+            # Do not overwrite any previously uploaded backup or failed draft.
+            tag="source-backup-$sha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+
+          mkdir "$work/assets"
+          cd "$work/assets"
+          git -C "$work/upstream.git" bundle create "$PWD/zitadel.bundle" refs/heads/main
+          # Restore into an independent repository to prove the bundle is self-contained.
+          git clone --bare --branch main "$PWD/zitadel.bundle" "$work/restore.git"
+          test "$(git -C "$work/restore.git" rev-parse refs/heads/main)" = "$sha"
+          git -C "$work/restore.git" fsck --full --no-dangling
+          rm -rf "$work/restore.git" "$work/upstream.git"
+
+          # GitHub limits individual release assets to less than 2 GiB.
+          if (( $(stat -c %s zitadel.bundle) >= 2147483648 )); then
+            split -b 1900M -d -a 4 zitadel.bundle zitadel.bundle.part-
+            rm zitadel.bundle
+          fi
+          sha256sum zitadel.bundle* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          # Release tags point to our own main, never to an upstream workflow commit.
+          # Publish only after every uploaded file's SHA-256 matches.
+          gh release create "$tag" zitadel.bundle* SHA256SUMS \
+            --target "$GITHUB_SHA" --draft --prerelease --latest=false \
+            --title "ZITADEL source backup $sha" \
+            --notes "Full Git history reachable from upstream main at $sha. Download assets and run sha256sum -c SHA256SUMS. For split bundles, concatenate zitadel.bundle.part-* in filename order into zitadel.bundle. Restore with git clone -b main zitadel.bundle zitadel."
+          release_id="$(gh release view "$tag" --json databaseId --jq .databaseId)"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" > "$work/remote-assets.json"
+          for file in zitadel.bundle* SHA256SUMS; do
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f1)"
+            jq -e --arg name "$file" --arg digest "$digest" \
+              'any(.[][]; .name == $name and .state == "uploaded" and .digest == $digest)' \
+              "$work/remote-assets.json" >/dev/null
+          done
+          gh release edit "$tag" --draft=false --prerelease --latest=false
+          echo "Verified backup of upstream main $sha published as $tag"
